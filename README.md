@@ -1,8 +1,8 @@
 # Gilded Thermal
 
-![make.fun entry](https://img.shields.io/badge/make.fun-entry-f2a65e)
-![license MIT](https://img.shields.io/badge/license-MIT-blue)
-![no dependencies](https://img.shields.io/badge/dependencies-none-8fffc0)
+[![make.fun · best-flight-game-20261220-1200](https://make.fun/badge/best-flight-game-20261220-1200.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+[![rank](https://make.fun/badge/best-flight-game-20261220-1200/hanhk112023-jpg/gilded-thermal-flight/rank.svg)](https://make.fun/bounty/best-flight-game-20261220-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
+[![reward](https://make.fun/badge/best-flight-game-20261220-1200/hanhk112023-jpg/gilded-thermal-flight/reward.svg)](https://make.fun/bounty/best-flight-game-20261220-1200?utm_source=github&utm_medium=readme&utm_campaign=best-flight-game-20261220-1200)
 
 A paper glider flight at dawn — a single-file canvas game with no
 dependencies, built for the make.fun best-flight-game bounty
