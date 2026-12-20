@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gilded Thermal — a paper glider flight</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b2340; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: pointer; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Gilded Thermal: hold to climb on rising air, release to glide down, thread golden rings and dodge storm clouds"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* Gilded Thermal — pilot a paper glider across a dawn sky.
+   Hold Space / mouse / touch to climb, release to sink. Ride the shimmering
+   thermal columns for free lift, thread golden rings to build a combo,
+   collect feathers, and keep clear of storm clouds and headwind birds.
+   Three hull hearts; the wind quickens the longer you stay aloft. */
+
+const W = 1280, H = 720;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+let viewScale = 1, viewX = 0, viewY = 0;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  viewScale = Math.min(canvas.width / W, canvas.height / H);
+  viewX = (canvas.width - W * viewScale) / 2;
+  viewY = (canvas.height - H * viewScale) / 2;
+}
+addEventListener('resize', resize);
+resize();
+
+/* ---------- seeded randomness (same sky for screenshots and replays) ---------- */
+const params = new URLSearchParams(location.search);
+let seed = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+function rnd() {
+  seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0;
+  return seed / 4294967296;
+}
+const rr = (a, b) => a + rnd() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+
+/* ---------- audio: soft wind, chimes, thuds (starts on first input) ---------- */
+let audio = null, muted = false;
+function ensureAudio() {
+  if (audio || muted) return;
+  try {
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    const len = audio.sampleRate * 2;
+    const buf = audio.createBuffer(1, len, audio.sampleRate);
+    const ch = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) { const w = Math.random() * 2 - 1; last = (last + 0.02 * w) / 1.02; ch[i] = last * 3; }
+    const src = audio.createBufferSource(); src.buffer = buf; src.loop = true;
+    const filt = audio.createBiquadFilter(); filt.type = 'bandpass'; filt.frequency.value = 480; filt.Q.value = 0.6;
+    const gain = audio.createGain(); gain.gain.value = 0.05;
+    src.connect(filt).connect(gain).connect(audio.destination);
+    src.start();
+    audio._wind = gain; audio._filt = filt;
+  } catch (e) { audio = null; }
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (!audio || muted) return;
+  const t = audio.currentTime;
+  const osc = audio.createOscillator(), g = audio.createGain();
+  osc.type = type; osc.frequency.setValueAtTime(freq, t);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  osc.connect(g).connect(audio.destination);
+  osc.start(t); osc.stop(t + dur + 0.02);
+}
+const sfx = {
+  ring(combo) { tone(660 + combo * 60, 0.35, 'sine', 0.16); tone(990 + combo * 60, 0.4, 'sine', 0.08); },
+  feather() { tone(880, 0.18, 'triangle', 0.12, 1320); },
+  hit() { tone(140, 0.3, 'sawtooth', 0.14, 60); },
+  thermal() { tone(392, 0.5, 'sine', 0.05, 587); },
+  over() { tone(523, 0.5, 'triangle', 0.12); setTimeout(() => tone(392, 0.6, 'triangle', 0.12), 220); setTimeout(() => tone(262, 0.9, 'triangle', 0.12), 480); },
+};
+
+/* ---------- world state ---------- */
+const BEST_KEY = 'gilded-thermal.best';
+let best = 0;
+try { best = parseInt(localStorage.getItem(BEST_KEY) || '0', 10) || 0; } catch (e) { /* private mode */ }
+
+const G = {
+  mode: 'title',            // title | play | end
+  paused: false,
+  time: 0, distance: 0, score: 0, combo: 0, comboTimer: 0,
+  hull: 3, speed: 300, shake: 0, flash: 0, gust: 0, gustTimer: 6,
+  ringsHit: 0, feathers: 0, message: '', messageTimer: 0,
+};
+const glider = { x: 300, y: 340, vy: 0, bank: 0, invuln: 0, trail: [] };
+let rings = [], feathers = [], storms = [], birds = [], thermals = [], particles = [], popups = [];
+let spawn = { ring: 1.2, feather: 3, storm: 4, bird: 7, thermal: 2 };
+let holding = false, pointerY = null, keys = {};
+
+function reset() {
+  glider.x = 300;
+  G.time = 0; G.distance = 0; G.score = 0; G.combo = 0; G.comboTimer = 0;
+  G.hull = 3; G.speed = 300; G.shake = 0; G.flash = 0; G.gust = 0; G.gustTimer = 6;
+  G.ringsHit = 0; G.feathers = 0; G.message = ''; G.messageTimer = 0; G.paused = false;
+  glider.y = 340; glider.vy = 0; glider.bank = 0; glider.invuln = 0; glider.trail = [];
+  rings = []; feathers = []; storms = []; birds = []; thermals = []; particles = []; popups = [];
+  spawn = { ring: 0.8, feather: 2.5, storm: 3.5, bird: 6, thermal: 1.5 };
+}
+function say(text) { statusEl.textContent = text; }
+function announce(text, secs) { G.message = text; G.messageTimer = secs || 2.2; say(text); }
+function popup(x, y, text, colour) { popups.push({ x, y, text, colour, life: 1.1 }); }
+function burst(x, y, colour, n, spread) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd() * Math.PI * 2, s = rr(30, spread || 170);
+    particles.push({ x, y, vx: Math.cos(a) * s - 60, vy: Math.sin(a) * s, life: rr(0.4, 0.95), max: 0.95, colour, size: rr(2, 4.5) });
+  }
+}
+
+/* ---------- scenery: three parallax ridges, generated once ---------- */
+function ridge(baseY, amp, step) {
+  const pts = [];
+  let y = baseY;
+  for (let x = -step; x <= W + step * 2; x += step) {
+    y = clamp(y + rr(-amp, amp), baseY - amp * 1.7, baseY + amp * 0.6);
+    pts.push({ x, y });
+  }
+  return pts;
+}
+const ridges = [
+  { pts: ridge(560, 46, 130), colour: '#5a4a7a', alpha: 0.55, par: 0.12 },
+  { pts: ridge(612, 38, 105), colour: '#40355e', alpha: 0.8, par: 0.28 },
+  { pts: ridge(664, 26, 84), colour: '#2b2344', alpha: 1, par: 0.55 },
+];
+const stars = Array.from({ length: 90 }, () => ({ x: rnd() * W, y: rnd() * 300, r: rr(0.6, 1.9), tw: rnd() * 6.28 }));
+const wisps = Array.from({ length: 14 }, () => ({ x: rnd() * (W + 300), y: rr(60, 560), s: rr(0.6, 1.7), v: rr(8, 26) }));
+
+/* ---------- spawning ---------- */
+function spawnRing() {
+  const cy = rr(150, 560);
+  rings.push({ x: W + 90, y: cy, r: rr(46, 58), passed: false, counted: false, spin: rnd() * 6.28 });
+  if (rnd() < 0.45) rings.push({ x: W + 90 + rr(210, 300), y: clamp(cy + rr(-150, 150), 140, 570), r: rr(44, 54), passed: false, counted: false, spin: rnd() * 6.28 });
+}
+function spawnFeather() { feathers.push({ x: W + 60, y: rr(130, 580), phase: rnd() * 6.28, taken: false }); }
+function spawnStorm() { storms.push({ x: W + 160, y: rr(150, 540), r: rr(58, 86), phase: rnd() * 6.28, struck: false }); }
+function spawnBird() { birds.push({ x: W + 80, y: rr(140, 520), phase: rnd() * 6.28, speed: rr(120, 200) }); }
+function spawnThermal() { thermals.push({ x: W + 140, w: rr(110, 150), phase: rnd() * 6.28, announced: false }); }
+
+/* ---------- update ---------- */
+function update(dt) {
+  G.time += dt;
+  const targetSpeed = 300 + Math.min(260, G.time * 4.2) + G.gust;
+  G.speed = lerp(G.speed, targetSpeed, dt * 0.8);
+  G.distance += G.speed * dt / 50;
+  G.score += dt * 6;
+  if (G.comboTimer > 0) { G.comboTimer -= dt; if (G.comboTimer <= 0) G.combo = 0; }
+  if (G.messageTimer > 0) G.messageTimer -= dt;
+  G.shake = Math.max(0, G.shake - dt * 26);
+  G.flash = Math.max(0, G.flash - dt * 2.4);
+  glider.invuln = Math.max(0, glider.invuln - dt);
+
+  G.gustTimer -= dt;
+  if (G.gustTimer <= 0) {
+    G.gust = rnd() < 0.5 ? rr(50, 110) : rr(-70, -30);
+    G.gustTimer = rr(7, 13);
+    announce(G.gust > 0 ? 'Tailwind gust!' : 'Headwind — hold on!', 1.6);
+  }
+  G.gust = lerp(G.gust, 0, dt * 0.25);
+
+  /* glider physics: lift while holding, gravity otherwise, thermals add lift */
+  let lift = holding ? -1180 : 0;
+  let inThermal = false;
+  for (const t of thermals) {
+    if (Math.abs(glider.x - t.x) < t.w / 2) {
+      inThermal = true;
+      if (!t.announced) { t.announced = true; announce('Thermal! Free lift', 1.4); sfx.thermal(); }
+    }
+  }
+  if (inThermal) lift -= 900;
+  if (pointerY !== null && !holding) lift += clamp((pointerY - glider.y) * 6, -700, 700);
+  glider.vy += (520 + lift) * dt;
+  glider.vy *= Math.pow(0.32, dt);           // air drag
+  glider.vy = clamp(glider.vy, -430, 430);
+  glider.y += glider.vy * dt;
+  if (glider.y < 64) { glider.y = 64; glider.vy = Math.max(glider.vy, 0); }
+  if (glider.y > H - 92) { glider.y = H - 92; glider.vy = Math.min(glider.vy, -60); }
+  glider.bank = lerp(glider.bank, clamp(glider.vy / 620, -0.55, 0.6), dt * 7);
+  glider.trail.push({ x: glider.x - 34, y: glider.y + 6, life: 0.55 });
+  if (glider.trail.length > 42) glider.trail.shift();
+  for (const p of glider.trail) { p.x -= G.speed * dt * 0.92; p.life -= dt; }
+  glider.trail = glider.trail.filter(p => p.life > 0);
+  if (inThermal && rnd() < 0.6) {
+    particles.push({ x: glider.x + rr(-40, 40), y: glider.y + rr(10, 60), vx: rr(-20, 20), vy: rr(-190, -120), life: rr(0.4, 0.8), max: 0.8, colour: '#ffe9a8', size: rr(1.6, 3.2) });
+  }
+  if (audio && audio._wind) {
+    audio._wind.gain.value = muted ? 0 : 0.03 + G.speed / 9000;
+    audio._filt.frequency.value = 380 + G.speed * 0.9;
+  }
+
+  /* spawners */
+  spawn.ring -= dt; if (spawn.ring <= 0) { spawnRing(); spawn.ring = rr(2.1, 3.4) * (300 / G.speed) + 0.7; }
+  spawn.feather -= dt; if (spawn.feather <= 0) { spawnFeather(); spawn.feather = rr(3.2, 5.5); }
+  spawn.storm -= dt; if (spawn.storm <= 0) { spawnStorm(); spawn.storm = Math.max(1.7, rr(3.4, 5.2) - G.time * 0.012); }
+  spawn.bird -= dt; if (spawn.bird <= 0) { spawnBird(); spawn.bird = rr(5, 9); }
+  spawn.thermal -= dt; if (spawn.thermal <= 0) { spawnThermal(); spawn.thermal = rr(6, 10); }
+
+  const drift = G.speed * dt;
+  for (const r of rings) {
+    r.x -= drift; r.spin += dt * 2.2;
+    if (!r.counted && r.x < glider.x) {
+      r.counted = true;
+      if (Math.abs(glider.y - r.y) < r.r - 8) {
+        r.passed = true; G.ringsHit++;
+        G.combo = Math.min(G.combo + 1, 9); G.comboTimer = 6;
+        const pts = 50 * G.combo;
+        G.score += pts;
+        popup(r.x, r.y - r.r - 14, '+' + pts + (G.combo > 1 ? '  ×' + G.combo : ''), '#ffd95e');
+        burst(r.x, r.y, '#ffd95e', 16, 200);
+        sfx.ring(G.combo);
+        say('Through the ring. Combo ' + G.combo + '. Score ' + Math.floor(G.score) + '.');
+      } else if (G.combo > 0) {
+        G.combo = 0; popup(r.x, r.y - r.r - 14, 'combo lost', '#c9b8e8');
+      }
+    }
+  }
+  rings = rings.filter(r => r.x > -110);
+
+  for (const f of feathers) {
+    f.x -= drift; f.phase += dt * 3;
+    if (!f.taken && Math.hypot(glider.x - f.x, glider.y - f.y) < 46) {
+      f.taken = true; G.feathers++; G.score += 75;
+      popup(f.x, f.y - 30, '+75 feather', '#fff3c4');
+      burst(f.x, f.y, '#fff3c4', 10, 130);
+      sfx.feather();
+    }
+  }
+  feathers = feathers.filter(f => !f.taken && f.x > -60);
+
+  const hit = (x, y, r, label) => {
+    if (glider.invuln > 0) return false;
+    if (Math.hypot(glider.x - x, glider.y - y) < r) {
+      G.hull--; G.combo = 0; G.shake = 11; G.flash = 0.85; glider.invuln = 1.6;
+      burst(glider.x, glider.y, '#ff9d7a', 22, 240);
+      sfx.hit();
+      announce(label + ' Hull ' + Math.max(G.hull, 0) + ' of 3.', 2);
+      if (G.hull <= 0) endFlight();
+      return true;
+    }
+    return false;
+  };
+  for (const s of storms) {
+    s.x -= drift * 0.94; s.phase += dt;
+    if (!s.struck && hit(s.x, s.y, s.r * 0.78, 'Storm cloud!')) s.struck = true;
+  }
+  storms = storms.filter(s => s.x > -220);
+  for (const b of birds) {
+    b.x -= drift + b.speed * dt; b.phase += dt * 11;
+    b.y += Math.sin(b.phase * 0.55) * 26 * dt;
+    hit(b.x, b.y, 30, 'Bird strike!');
+  }
+  birds = birds.filter(b => b.x > -80);
+  for (const t of thermals) t.x -= drift;
+  thermals = thermals.filter(t => t.x > -180);
+
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 130 * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const p of popups) { p.y -= 42 * dt; p.life -= dt; }
+  popups = popups.filter(p => p.life > 0);
+}
+
+function endFlight() {
+  G.mode = 'end';
+  const final = Math.floor(G.score);
+  if (final > best) { best = final; try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) { /* ignore */ } }
+  sfx.over();
+  say('Flight over. Score ' + final + '. Best ' + best + '. Press Enter to fly again.');
+}
+function startFlight() {
+  reset();
+  G.mode = 'play';
+  ensureAudio();
+  announce('Hold to climb — thread the golden rings!', 2.4);
+}
+
+/* ---------- drawing ---------- */
+function skyGradient() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#232a52');
+  g.addColorStop(0.42, '#5b4a86');
+  g.addColorStop(0.72, '#c96f5e');
+  g.addColorStop(1, '#f2a65e');
+  return g;
+}
+function drawSky(t) {
+  ctx.fillStyle = skyGradient();
+  ctx.fillRect(0, 0, W, H);
+  for (const s of stars) {
+    ctx.globalAlpha = 0.35 + 0.4 * Math.abs(Math.sin(t * 0.7 + s.tw));
+    ctx.fillStyle = '#fff6dd';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  const sunX = 1010, sunY = 470;
+  const glow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 330);
+  glow.addColorStop(0, 'rgba(255,214,140,0.85)');
+  glow.addColorStop(0.25, 'rgba(255,170,100,0.35)');
+  glow.addColorStop(1, 'rgba(255,150,90,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(sunX - 340, sunY - 340, 680, 680);
+  ctx.fillStyle = '#ffd98c';
+  ctx.beginPath(); ctx.arc(sunX, sunY, 52, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#ffeec2';
+  ctx.beginPath(); ctx.arc(sunX, sunY, 40, 0, 6.29); ctx.fill();
+}
+function drawRidges() {
+  for (const layer of ridges) {
+    const off = (G.distance * 50 * layer.par) % 1820;
+    ctx.globalAlpha = layer.alpha;
+    ctx.fillStyle = layer.colour;
+    for (const shift of [-off, 1820 - off]) {
+      ctx.beginPath();
+      ctx.moveTo(-160 + shift, H);
+      for (const p of layer.pts) ctx.lineTo(p.x + shift, p.y);
+      ctx.lineTo(W + 220 + shift, H);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function cloudShape(x, y, s, colour, alpha) {
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = colour;
+  ctx.beginPath();
+  ctx.ellipse(x, y, 62 * s, 24 * s, 0, 0, 6.29);
+  ctx.ellipse(x - 42 * s, y + 8 * s, 42 * s, 18 * s, 0, 0, 6.29);
+  ctx.ellipse(x + 44 * s, y + 7 * s, 46 * s, 19 * s, 0, 0, 6.29);
+  ctx.ellipse(x - 8 * s, y - 16 * s, 40 * s, 20 * s, 0, 0, 6.29);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+function drawWisps(dt) {
+  for (const c of wisps) {
+    c.x -= (c.v + G.speed * 0.16) * dt;
+    if (c.x < -260) { c.x = W + 240; c.y = rr(50, 560); }
+    cloudShape(c.x, c.y, c.s, '#f7c9a8', 0.16);
+  }
+}
+function drawThermal(t, time) {
+  const grad = ctx.createLinearGradient(t.x - t.w / 2, 0, t.x + t.w / 2, 0);
+  grad.addColorStop(0, 'rgba(255,233,168,0)');
+  grad.addColorStop(0.5, 'rgba(255,233,168,0.20)');
+  grad.addColorStop(1, 'rgba(255,233,168,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(t.x - t.w / 2, 40, t.w, H - 130);
+  ctx.strokeStyle = 'rgba(255,240,190,0.5)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 5; i++) {
+    const yy = H - 110 - ((time * 150 + i * 128 + t.phase * 40) % 560);
+    const xx = t.x + Math.sin(time * 2.4 + i * 1.7 + t.phase) * t.w * 0.26;
+    ctx.beginPath();
+    ctx.arc(xx, yy, 13, Math.PI * 0.15, Math.PI * 1.25);
+    ctx.stroke();
+  }
+}
+function drawRing(r, time) {
+  const pulse = 1 + Math.sin(time * 3 + r.spin) * 0.035;
+  ctx.save();
+  ctx.translate(r.x, r.y);
+  ctx.scale(pulse, pulse);
+  ctx.shadowColor = r.passed ? 'rgba(140,255,190,0.9)' : 'rgba(255,190,60,0.85)';
+  ctx.shadowBlur = 22;
+  ctx.lineWidth = 9;
+  ctx.strokeStyle = r.passed ? '#8fffc0' : '#ffbe3c';
+  ctx.beginPath(); ctx.arc(0, 0, r.r, 0, 6.29); ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,248,220,0.95)';
+  ctx.beginPath(); ctx.arc(0, 0, r.r - 6, r.spin, r.spin + 2.1); ctx.stroke();
+  ctx.beginPath(); ctx.arc(0, 0, r.r - 6, r.spin + Math.PI, r.spin + Math.PI + 2.1); ctx.stroke();
+  for (let i = 0; i < 4; i++) {
+    const a = r.spin * 0.7 + i * Math.PI / 2;
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath();
+    ctx.arc(Math.cos(a) * r.r, Math.sin(a) * r.r, 4.5, 0, 6.29);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+function drawFeather(f) {
+  const y = f.y + Math.sin(f.phase) * 9;
+  ctx.save();
+  ctx.translate(f.x, y);
+  ctx.rotate(Math.sin(f.phase * 0.8) * 0.5 - 0.5);
+  ctx.shadowColor = 'rgba(255,240,190,0.9)'; ctx.shadowBlur = 14;
+  ctx.fillStyle = '#fff6da';
+  ctx.beginPath();
+  ctx.moveTo(0, -26);
+  ctx.quadraticCurveTo(20, -8, 12, 16);
+  ctx.quadraticCurveTo(6, 28, 0, 30);
+  ctx.quadraticCurveTo(-14, 12, -10, -10);
+  ctx.quadraticCurveTo(-6, -22, 0, -26);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#d9a94e'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(0, -24); ctx.quadraticCurveTo(2, 4, 0, 34); ctx.stroke();
+  ctx.restore();
+}
+function drawStorm(s, time) {
+  const flicker = Math.sin(time * 9 + s.phase * 7) > 0.86;
+  cloudShape(s.x, s.y, s.r / 52, '#33304e', 0.96);
+  cloudShape(s.x - 12, s.y - 14, s.r / 68, '#454168', 0.95);
+  ctx.strokeStyle = flicker ? '#ffe66e' : 'rgba(255,230,110,0.55)';
+  ctx.lineWidth = 3.4;
+  ctx.lineJoin = 'round';
+  const bx = s.x + Math.sin(s.phase) * 18, by = s.y + s.r * 0.42;
+  ctx.beginPath();
+  ctx.moveTo(bx + 8, by);
+  ctx.lineTo(bx - 8, by + 30);
+  ctx.lineTo(bx + 3, by + 30);
+  ctx.lineTo(bx - 12, by + 62);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(170,200,255,0.5)';
+  for (let i = 0; i < 7; i++) {
+    const rx = s.x - s.r * 0.7 + ((i * 37 + Math.floor(time * 160)) % Math.max(20, s.r * 1.4));
+    const ry = s.y + s.r * 0.55 + ((i * 23 + Math.floor(time * 260)) % 54);
+    ctx.fillRect(rx, ry, 2, 11);
+  }
+}
+function drawBird(b) {
+  const flap = Math.sin(b.phase) * 13;
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.fillStyle = '#2e2a4a';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 17, 7, 0, 0, 6.29);
+  ctx.fill();
+  ctx.beginPath(); ctx.arc(-16, -3, 6, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#f2a65e';
+  ctx.beginPath(); ctx.moveTo(-21, -3); ctx.lineTo(-30, -1); ctx.lineTo(-21, 2); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#2e2a4a'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(2, -2); ctx.quadraticCurveTo(-6, -16 - flap, -24, -14 - flap); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(6, 1); ctx.quadraticCurveTo(14, -12 - flap, 28, -10 - flap); ctx.stroke();
+  ctx.restore();
+}
+function drawGlider(time) {
+  for (let i = 0; i < glider.trail.length; i++) {
+    const p = glider.trail[i];
+    ctx.globalAlpha = Math.max(0, p.life) * 0.5;
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath(); ctx.arc(p.x, p.y, 2 + i * 0.09, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (glider.invuln > 0 && Math.floor(time * 14) % 2 === 0) ctx.globalAlpha = 0.35;
+  ctx.save();
+  ctx.translate(glider.x, glider.y + Math.sin(time * 2.6) * 2.5);
+  ctx.rotate(glider.bank);
+  ctx.shadowColor = 'rgba(40,20,60,0.45)'; ctx.shadowBlur = 12; ctx.shadowOffsetY = 7;
+  /* paper glider: swept wing, folded body, gilded tips */
+  ctx.fillStyle = '#fdf6e3';
+  ctx.beginPath();
+  ctx.moveTo(46, 0); ctx.lineTo(-38, -21); ctx.lineTo(-24, -2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f3dfae';
+  ctx.beginPath();
+  ctx.moveTo(46, 0); ctx.lineTo(-24, -2); ctx.lineTo(-34, 17); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#e8b64c';
+  ctx.beginPath();
+  ctx.moveTo(-38, -21); ctx.lineTo(-24, -2); ctx.lineTo(-31, -6); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(-34, 17); ctx.lineTo(-24, -2); ctx.lineTo(-28, 8); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,110,40,0.65)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(46, 0); ctx.lineTo(-26, -2); ctx.stroke();
+  ctx.fillStyle = '#c96f5e';
+  ctx.beginPath(); ctx.arc(16, -3, 4.6, 0, 6.29); ctx.fill();
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+function panel(x, y, w, h) {
+  ctx.fillStyle = 'rgba(24,20,48,0.62)';
+  ctx.strokeStyle = 'rgba(255,217,140,0.4)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 16);
+  ctx.fill(); ctx.stroke();
+}
+function text(str, x, y, size, colour, align, weight) {
+  ctx.font = (weight || 600) + ' ' + size + 'px Georgia, "Times New Roman", serif';
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = colour;
+  ctx.fillText(str, x, y);
+}
+function drawHUD() {
+  panel(22, 20, 300, 86);
+  text('SCORE  ' + Math.floor(G.score), 42, 46, 27, '#ffe9a8', 'left', 700);
+  text(Math.floor(G.distance) + ' m   ·   rings ' + G.ringsHit + '   ·   feathers ' + G.feathers, 42, 82, 16, '#e8ddff');
+  if (G.combo > 1) {
+    text('COMBO ×' + G.combo, 42, 128, 21, '#ffd95e', 'left', 700);
+    ctx.fillStyle = 'rgba(255,217,94,0.85)';
+    ctx.fillRect(42, 143, 150 * clamp(G.comboTimer / 6, 0, 1), 5);
+  }
+  panel(W - 252, 20, 230, 86);
+  text('HULL', W - 232, 44, 15, '#c9b8e8');
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < G.hull ? '#ff8f6e' : 'rgba(255,255,255,0.18)';
+    const hx = W - 150 + i * 40, hy = 44;
+    ctx.beginPath();
+    ctx.moveTo(hx, hy + 11);
+    ctx.bezierCurveTo(hx - 17, hy - 4, hx - 8, hy - 16, hx, hy - 6);
+    ctx.bezierCurveTo(hx + 8, hy - 16, hx + 17, hy - 4, hx, hy + 11);
+    ctx.fill();
+  }
+  const alt = clamp(1 - (glider.y - 64) / (H - 156), 0, 1);
+  text('ALTITUDE', W - 232, 80, 15, '#c9b8e8');
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  ctx.fillRect(W - 140, 74, 104, 10);
+  ctx.fillStyle = '#8fd8ff';
+  ctx.fillRect(W - 140, 74, 104 * alt, 10);
+  if (G.messageTimer > 0) {
+    ctx.globalAlpha = clamp(G.messageTimer, 0, 1);
+    text(G.message, W / 2, 58, 27, '#fff3c4', 'center', 700);
+    ctx.globalAlpha = 1;
+  }
+  text('hold SPACE / touch to climb · P pause · M mute', W / 2, H - 26, 15, 'rgba(255,240,214,0.75)', 'center', 500);
+}
+function drawTitle(time) {
+  glider.x = 198;
+  glider.y = 330 + Math.sin(time * 1.4) * 26;
+  glider.bank = Math.sin(time * 1.4 + 0.7) * 0.16;
+  drawGlider(time);
+  panel(W / 2 - 360, 92, 720, 300);
+  text('GILDED THERMAL', W / 2, 168, 64, '#ffd95e', 'center', 700);
+  text('a paper glider flight at dawn', W / 2, 222, 24, '#e8ddff', 'center', 500);
+  text('Hold SPACE, mouse or touch to climb — release to glide down.', W / 2, 282, 20, '#fff3c4', 'center');
+  text('Thread golden rings for combos, ride thermals, dodge the storms.', W / 2, 314, 20, '#fff3c4', 'center');
+  const pulse = 0.72 + Math.sin(time * 3.2) * 0.28;
+  ctx.globalAlpha = pulse;
+  text('—  press ENTER or tap to take off  —', W / 2, 356, 22, '#8fffc0', 'center', 700);
+  ctx.globalAlpha = 1;
+  if (best > 0) text('best flight  ' + best, W / 2, 430, 18, '#c9b8e8', 'center');
+}
+function drawEnd() {
+  panel(W / 2 - 320, 150, 640, 330);
+  text('THE GLIDER RESTS', W / 2, 216, 46, '#ffd95e', 'center', 700);
+  text('score  ' + Math.floor(G.score) + '      best  ' + best, W / 2, 282, 26, '#fff3c4', 'center', 700);
+  text(Math.floor(G.distance) + ' metres aloft', W / 2, 332, 21, '#e8ddff', 'center');
+  text(G.ringsHit + ' rings threaded   ·   ' + G.feathers + ' feathers gathered', W / 2, 366, 21, '#e8ddff', 'center');
+  text('press ENTER or tap to fly again', W / 2, 430, 21, '#8fffc0', 'center', 700);
+}
+function draw(dt, time) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#1b2340';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const shX = G.shake ? rr(-G.shake, G.shake) : 0;
+  const shY = G.shake ? rr(-G.shake, G.shake) : 0;
+  ctx.setTransform(viewScale, 0, 0, viewScale, viewX + shX * viewScale, viewY + shY * viewScale);
+  drawSky(time);
+  drawWisps(G.mode === 'play' && !G.paused ? dt : 0);
+  for (const t of thermals) drawThermal(t, time);
+  drawRidges();
+  for (const r of rings) drawRing(r, time);
+  for (const f of feathers) drawFeather(f);
+  for (const s of storms) drawStorm(s, time);
+  for (const b of birds) drawBird(b);
+  for (const p of particles) {
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.colour;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (G.mode === 'play') { drawGlider(time); drawHUD(); }
+  if (G.mode === 'title') drawTitle(time);
+  if (G.mode === 'end') { drawGlider(time); drawEnd(); }
+  for (const p of popups) {
+    ctx.globalAlpha = clamp(p.life, 0, 1);
+    text(p.text, p.x, p.y, 23, p.colour, 'center', 700);
+  }
+  ctx.globalAlpha = 1;
+  if (G.flash > 0) {
+    ctx.fillStyle = 'rgba(255,90,60,' + (G.flash * 0.28) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (G.paused && G.mode === 'play') {
+    panel(W / 2 - 190, H / 2 - 70, 380, 140);
+    text('PAUSED', W / 2, H / 2 - 18, 38, '#ffd95e', 'center', 700);
+    text('press P to resume', W / 2, H / 2 + 30, 19, '#e8ddff', 'center');
+  }
+}
+
+/* ---------- input ---------- */
+function press() {
+  ensureAudio();
+  if (audio && audio.state === 'suspended') audio.resume();
+  if (G.mode !== 'play') { startFlight(); return; }
+  holding = true;
+}
+function release() { holding = false; }
+canvas.addEventListener('pointerdown', e => { pointerY = (e.clientY * (canvas.height / innerHeight) - viewY) / viewScale; press(); });
+addEventListener('pointerup', () => { release(); pointerY = null; });
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse') pointerY = (e.clientY * (canvas.height / innerHeight) - viewY) / viewScale;
+});
+addEventListener('keydown', e => {
+  if (e.repeat) return;
+  keys[e.code] = true;
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') { e.preventDefault(); press(); }
+  if (e.code === 'Enter' && G.mode !== 'play') startFlight();
+  if (e.code === 'KeyR' && G.mode === 'play') startFlight();
+  if (e.code === 'KeyP' && G.mode === 'play') { G.paused = !G.paused; say(G.paused ? 'Paused.' : 'Resumed.'); }
+  if (e.code === 'KeyM') { muted = !muted; say(muted ? 'Sound off.' : 'Sound on.'); }
+});
+addEventListener('keyup', e => {
+  keys[e.code] = false;
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') release();
+});
+
+/* ---------- screenshot staging (?shot=start|play|end&seed=n) ---------- */
+const shot = params.get('shot');
+if (shot === 'play' || shot === 'end') {
+  reset();
+  G.mode = shot === 'play' ? 'play' : 'end';
+  G.score = 1840; G.distance = 1240; G.ringsHit = 11; G.feathers = 4; G.combo = 4; G.comboTimer = 4;
+  G.hull = shot === 'play' ? 3 : 0;
+  glider.y = 322; glider.bank = -0.18;
+  for (let i = 0; i < 26; i++) glider.trail.push({ x: glider.x - 40 - i * 13, y: glider.y + 8 + Math.sin(i * 0.5) * 9, life: 0.55 - i * 0.016 });
+  rings.push({ x: 560, y: 300, r: 54, passed: false, counted: false, spin: 1.2 });
+  rings.push({ x: 880, y: 210, r: 50, passed: false, counted: false, spin: 3.4 });
+  rings.push({ x: 1130, y: 380, r: 56, passed: false, counted: false, spin: 5.1 });
+  feathers.push({ x: 710, y: 430, phase: 1.1, taken: false });
+  feathers.push({ x: 1010, y: 300, phase: 3.9, taken: false });
+  storms.push({ x: 760, y: 150, r: 72, phase: 2.2, struck: false });
+  storms.push({ x: 1180, y: 560, r: 62, phase: 4.6, struck: false });
+  birds.push({ x: 950, y: 470, phase: 2.8, speed: 150 });
+  thermals.push({ x: 430, w: 140, phase: 1.4, announced: true });
+  if (shot === 'play') announce('Thermal! Free lift', 3);
+  best = Math.max(best, 2210);
+} else if (shot === 'start') {
+  rings.push({ x: 900, y: 250, r: 54, passed: false, counted: false, spin: 0.6 });
+  feathers.push({ x: 1060, y: 400, phase: 2.0, taken: false });
+  thermals.push({ x: 760, w: 140, phase: 0.8, announced: true });
+}
+
+/* ---------- main loop: fixed-step simulation ---------- */
+let last = performance.now(), acc = 0, clock = 0;
+const STEP = 1 / 60;
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = Math.min((now - last) / 1000, 0.1);
+  last = now;
+  clock += dt;
+  if (G.mode === 'play' && !G.paused && !shot) {
+    acc += dt;
+    while (acc >= STEP) { update(STEP); acc -= STEP; }
+  }
+  draw(dt, clock);
+}
+requestAnimationFrame(frame);
+say('Gilded Thermal. Press Enter to take off. Hold Space to climb, release to glide.');
+</script>
+</body>
+</html>
